@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift run AutoClickerTests
+
+      - name: Build unsigned app bundle
+        # Proves the packaging path still works on every commit. Without a Developer ID in
+        # the environment the build script falls back to ad-hoc signing, which is fine here.
+        run: Scripts/build_app.sh 0.0.0-ci
+
+      - name: Verify the bundle is universal
+        run: |
+          archs="$(lipo -archs "dist/Auto Clicker.app/Contents/MacOS/AutoClicker")"
+          echo "architectures: ${archs}"
+          [[ "${archs}" == *arm64* && "${archs}" == *x86_64* ]] || {
+            echo "::error::bundle is not universal"
+            exit 1
+          }

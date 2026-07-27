@@ -1,0 +1,130 @@
+name: Release
+
+# Tag a commit to publish a release:
+#   git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, notarize, publish
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build_app.sh derives the build number from the commit count
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            version="${{ github.event.inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${version}" >>"$GITHUB_OUTPUT"
+          echo "Building ${version}"
+
+      - name: Test
+        run: swift run AutoClickerTests
+
+      - name: Import Developer ID certificate
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          # A throwaway keychain, unlocked only for this job, so the cert never lands in
+          # the runner's login keychain or persists past the build.
+          keychain_password="$(uuidgen)"
+          keychain="$RUNNER_TEMP/build.keychain-db"
+
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 900 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+
+          echo -n "${CERTIFICATE_P12}" | base64 --decode -o "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" \
+            -k "${keychain}" \
+            -P "${CERTIFICATE_PASSWORD}" \
+            -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
+          # Lets codesign use the key without an interactive prompt.
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${keychain_password}" "${keychain}" >/dev/null
+
+          security list-keychain -d user -s "${keychain}" login.keychain-db
+          security find-identity -v -p codesigning "${keychain}"
+
+      - name: Build signed app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: Scripts/build_app.sh "${VERSION}"
+
+      - name: Notarize and staple the app
+        env:
+          AC_APPLE_ID: ${{ secrets.AC_APPLE_ID }}
+          AC_TEAM_ID: ${{ secrets.AC_TEAM_ID }}
+          AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
+        run: Scripts/notarize.sh "dist/Auto Clicker.app"
+
+      - name: Build DMG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: Scripts/make_dmg.sh "${VERSION}"
+
+      - name: Notarize and staple the DMG
+        env:
+          AC_APPLE_ID: ${{ secrets.AC_APPLE_ID }}
+          AC_TEAM_ID: ${{ secrets.AC_TEAM_ID }}
+          AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: Scripts/notarize.sh "dist/AutoClicker-${VERSION}.dmg"
+
+      - name: Verify Gatekeeper accepts the result
+        run: |
+          # This is the check that predicts whether a downloader gets a clean launch.
+          spctl -a -vvv -t install "dist/Auto Clicker.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Auto Clicker.app"
+
+      - name: Checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd dist
+          shasum -a 256 "AutoClicker-${VERSION}.dmg" >"AutoClicker-${VERSION}.dmg.sha256"
+          cat "AutoClicker-${VERSION}.dmg.sha256"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Auto Clicker ${{ steps.version.outputs.version }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/AutoClicker-${{ steps.version.outputs.version }}.dmg
+            dist/AutoClicker-${{ steps.version.outputs.version }}.dmg.sha256
+          body: |
+            ## Install
+
+            1. Download `AutoClicker-${{ steps.version.outputs.version }}.dmg` below.
+            2. Open it and drag **Auto Clicker** to Applications.
+            3. Launch it — the icon appears in the menu bar, not the Dock.
+            4. macOS will ask for **Accessibility** access. Grant it: sending clicks is
+               impossible without it. System Settings → Privacy & Security → Accessibility.
+
+            This build is signed with a Developer ID and notarized by Apple, so it opens
+            without security warnings.
+
+            Press **⌥⌘C** anywhere to start or stop clicking. Requires macOS 13 or later
+            (Apple Silicon and Intel).
