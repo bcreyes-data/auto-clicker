@@ -42,6 +42,9 @@ final class AppModel: ObservableObject {
     @Published var stopAfterSeconds: Double = 30
     @Published var startDelaySeconds: Int = 0
     @Published var cornerGuardEnabled: Bool = true
+    /// Stop if the pointer drifts away from a fixed target — the corner guard is effectively
+    /// unreachable at high fixed-point rates, since each click warps the pointer straight back.
+    @Published var pointerGuardEnabled: Bool = true
     @Published var hotKey: HotKeyCombo = .defaultCombo
     @Published var launchAtLogin: Bool = false {
         didSet { applyLaunchAtLogin() }
@@ -63,6 +66,10 @@ final class AppModel: ObservableObject {
     private var permissionTimer: Timer?
     private var saveCancellable: AnyCancellable?
     private var isLoading = true
+    /// Live only while a run with the corner guard enabled is in flight, so its geometry can be
+    /// refreshed if a display is plugged in or unplugged mid-run.
+    private var screenGuard: RefreshableScreenGuard?
+    private var screenParamsObserver: NSObjectProtocol?
 
     var isCountingDown: Bool { countdownRemaining > 0 }
 
@@ -86,10 +93,24 @@ final class AppModel: ObservableObject {
         registerHotKey()
         startPermissionPolling()
 
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.screenGuard?.refresh() }
+        }
+
         // Persist on any change, coalesced so dragging a slider doesn't hammer the disk.
         saveCancellable = objectWillChange
             .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.save() }
+    }
+
+    deinit {
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
     }
 
     // MARK: - Derived settings
@@ -185,13 +206,21 @@ final class AppModel: ObservableObject {
     }
 
     private func beginRun() {
-        // Built here, on the main thread, because it snapshots screen geometry.
-        let guardClosure = cornerGuardEnabled ? SafetyGuards.screenCorners() : nil
-        isRunning = engine.start(settings: settings, safetyGuard: guardClosure)
+        // Built here, on the main thread, because it snapshots screen geometry. Kept around
+        // (rather than a one-shot closure) so `screenParamsObserver` can refresh it if a
+        // display is plugged in or unplugged mid-run.
+        let refreshable = cornerGuardEnabled ? RefreshableScreenGuard() : nil
+        screenGuard = refreshable
+        isRunning = engine.start(
+            settings: settings,
+            safetyGuard: refreshable?.guardClosure(),
+            stopIfPointerMoves: pointerGuardEnabled && useFixedPosition
+        )
     }
 
     private func handleStop(reason: StopReason) {
         isRunning = false
+        screenGuard = nil
         switch reason {
         case .userRequested:
             message = nil
@@ -199,6 +228,8 @@ final class AppModel: ObservableObject {
             message = "Finished · \(status.clicks) clicks"
         case .safetyGuard:
             message = "Stopped — pointer hit a screen corner"
+        case .pointerMoved:
+            message = "Stopped — pointer moved off the target"
         }
     }
 
@@ -291,6 +322,7 @@ final class AppModel: ObservableObject {
         var startDelaySeconds: Int
         var cornerGuardEnabled: Bool
         var hotKey: HotKeyCombo
+        var pointerGuardEnabled: Bool?
     }
 
     private static let defaultsKey = "com.crosbybi.autoclicker.settings"
@@ -310,7 +342,8 @@ final class AppModel: ObservableObject {
             stopAfterSeconds: stopAfterSeconds,
             startDelaySeconds: startDelaySeconds,
             cornerGuardEnabled: cornerGuardEnabled,
-            hotKey: hotKey
+            hotKey: hotKey,
+            pointerGuardEnabled: pointerGuardEnabled
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
@@ -323,10 +356,19 @@ final class AppModel: ObservableObject {
               let state = try? JSONDecoder().decode(Persisted.self, from: data)
         else { return }
 
-        clicksPerSecond = state.clicksPerSecond
-        jitterPercent = state.jitterPercent
+        // Route through ClickSettings so a corrupted or hand-edited defaults blob can't display
+        // an absurd value (e.g. a rate field reading 1e9) — the engine was already safe since
+        // `settings` re-clamps on every read; this fixes what gets displayed.
+        let clamped = ClickSettings(
+            clicksPerSecond: state.clicksPerSecond,
+            jitterFraction: state.jitterPercent / 100,
+            clicksPerTick: state.clicksPerTick
+        )
+
+        clicksPerSecond = clamped.clicksPerSecond
+        jitterPercent = clamped.jitterFraction * 100
         button = state.button
-        clicksPerTick = state.clicksPerTick
+        clicksPerTick = clamped.clicksPerTick
         useFixedPosition = state.useFixedPosition
         fixedX = state.fixedX
         fixedY = state.fixedY
@@ -336,5 +378,6 @@ final class AppModel: ObservableObject {
         startDelaySeconds = state.startDelaySeconds
         cornerGuardEnabled = state.cornerGuardEnabled
         hotKey = state.hotKey
+        pointerGuardEnabled = state.pointerGuardEnabled ?? true
     }
 }

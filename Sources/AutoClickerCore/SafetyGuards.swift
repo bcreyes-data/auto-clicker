@@ -8,26 +8,6 @@ import Foundation
 /// to interact with anything. Slamming the pointer into a screen corner is a gesture that
 /// always works, needs no key combination, and is nearly impossible to trigger by accident.
 public enum SafetyGuards {
-    /// Builds a guard that fires when the pointer sits within `margin` points of any corner
-    /// of any screen.
-    ///
-    /// Screen geometry is captured once, when the guard is created, so the returned closure
-    /// is safe to call from the engine's background thread. Call this on the main thread at
-    /// the moment a run starts.
-    @MainActor
-    public static func screenCorners(margin: CGFloat = 6) -> ClickEngine.SafetyGuard {
-        let corners = cornerPoints()
-        let marginSquared = margin * margin
-        return { point in
-            for corner in corners {
-                let dx = point.x - corner.x
-                let dy = point.y - corner.y
-                if dx * dx + dy * dy <= marginSquared { return true }
-            }
-            return false
-        }
-    }
-
     /// Corners of every attached screen, in global display coordinates (top-left origin),
     /// which is the space `CGEvent` locations use.
     @MainActor
@@ -52,5 +32,50 @@ public enum SafetyGuards {
             points.append(CGPoint(x: right, y: bottom - 1))
         }
         return points
+    }
+}
+
+/// A corner guard: fires when the pointer sits within `margin` points of any screen corner, and
+/// its geometry can be refreshed while a run is in flight.
+///
+/// A one-shot snapshot taken at run start goes stale the moment a display is plugged in or
+/// unplugged mid-run. This holds the geometry behind a lock so the main thread can call
+/// `refresh()` on `NSApplication.didChangeScreenParametersNotification` while the engine's
+/// background thread keeps reading through `guardClosure()`.
+public final class RefreshableScreenGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var corners: [CGPoint]
+    private let marginSquared: CGFloat
+
+    @MainActor
+    public init(margin: CGFloat = 6) {
+        self.marginSquared = margin * margin
+        self.corners = SafetyGuards.cornerPoints()
+    }
+
+    /// Re-snapshots screen geometry. Call on the main thread whenever it may have changed.
+    @MainActor
+    public func refresh() {
+        let updated = SafetyGuards.cornerPoints()
+        lock.lock()
+        corners = updated
+        lock.unlock()
+    }
+
+    /// A `ClickEngine.SafetyGuard` closure backed by this guard's current geometry.
+    public func guardClosure() -> ClickEngine.SafetyGuard {
+        { [weak self] point in
+            guard let self else { return false }
+            self.lock.lock()
+            let corners = self.corners
+            let marginSquared = self.marginSquared
+            self.lock.unlock()
+            for corner in corners {
+                let dx = point.x - corner.x
+                let dy = point.y - corner.y
+                if dx * dx + dy * dy <= marginSquared { return true }
+            }
+            return false
+        }
     }
 }

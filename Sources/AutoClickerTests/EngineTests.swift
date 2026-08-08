@@ -18,6 +18,7 @@ private struct Fixture {
     func run(
         _ settings: ClickSettings,
         safetyGuard: ClickEngine.SafetyGuard? = nil,
+        stopIfPointerMoves: Bool = false,
         timeout: TimeInterval = 10
     ) -> StopReason? {
         let done = DispatchSemaphore(value: 0)
@@ -26,7 +27,11 @@ private struct Fixture {
             box.value = reason
             done.signal()
         }
-        _ = engine.start(settings: settings, safetyGuard: safetyGuard)
+        _ = engine.start(
+            settings: settings,
+            safetyGuard: safetyGuard,
+            stopIfPointerMoves: stopIfPointerMoves
+        )
         guard done.wait(timeout: .now() + timeout) == .success else { return nil }
         return box.value
     }
@@ -195,6 +200,116 @@ func runEngineTests(_ t: TestRunner) {
         t.expect(box.all.contains { $0.isRunning }, "expected at least one running status")
         t.expect(box.all.last?.isRunning == false, "the last status must report stopped")
         t.expectEqual(box.all.last?.clicks, 10)
+    }
+
+    t.test("the safety guard interrupts a slow tick instead of waiting out the whole interval") {
+        // Regression for D1: at the slowest configured rate the gap between ticks is 20s: the
+        // guard must be evaluated inside the wait, not only after it returns.
+        let emitter = FakeEmitter()
+        let clock = SlicedVirtualClock()
+        let engine = ClickEngine(emitter: emitter, clock: clock, callbackQueue: callbackQueue)
+        let done = DispatchSemaphore(value: 0)
+        let box = ReasonBox()
+        engine.onStop = { reason in
+            box.value = reason
+            done.signal()
+        }
+
+        let start = clock.now()
+        let tripAt = start + 0.5 // a small fraction of the 20s interval below
+        _ = engine.start(
+            settings: ClickSettings(clicksPerSecond: ClickSettings.minClicksPerSecond, stopCondition: .never),
+            safetyGuard: { _ in clock.now() >= tripAt }
+        )
+        t.expect(done.wait(timeout: .now() + 10) == .success, "run did not stop")
+        t.expectEqual(box.value, .safetyGuard)
+        t.expect(
+            clock.now() - start < 2,
+            "guard should interrupt well before the 20s deadline, took \(clock.now() - start)s"
+        )
+    }
+
+    t.test("a move precedes the first click at a fixed target") {
+        let f = Fixture()
+        let target = CGPoint(x: 640, y: 480)
+        f.emitter.cursor = CGPoint(x: 5, y: 5)
+        f.run(
+            ClickSettings(clicksPerSecond: 50, target: .fixed(target), stopCondition: .afterClicks(3))
+        )
+        t.expectEqual(f.emitter.moves, [target], "only the first tick should move — the rest are already there")
+        t.expectEqual(f.emitter.actions.first, .move(target))
+        t.expectEqual(
+            f.emitter.actions[1],
+            .click(FakeEmitter.Emission(point: target, button: .left, clickCount: 1))
+        )
+    }
+
+    t.test("no move is emitted for a cursor target") {
+        let f = Fixture()
+        f.emitter.cursor = CGPoint(x: 111, y: 222)
+        f.run(ClickSettings(clicksPerSecond: 50, stopCondition: .afterClicks(3)))
+        t.expect(f.emitter.moves.isEmpty, "cursor targets should never be moved")
+    }
+
+    t.test("no redundant move is emitted once the pointer is already at the target") {
+        let f = Fixture()
+        let target = CGPoint(x: 300, y: 300)
+        f.emitter.cursor = target
+        f.run(
+            ClickSettings(clicksPerSecond: 50, target: .fixed(target), stopCondition: .afterClicks(5))
+        )
+        t.expect(f.emitter.moves.isEmpty, "the pointer started at the target, so no move was needed")
+    }
+
+    t.test("pointer drift away from a fixed target stops the run") {
+        // VirtualClock checks `shouldAbort` only once per tick, so a mutation made inside that
+        // same check can never be observed by it — the guard would only ever see the drift
+        // after the next tick's move-to-target had already silently corrected it. SlicedVirtualClock
+        // checks repeatedly within a single wait, matching how the guard actually gets a chance
+        // to see a live drift on the real system.
+        let emitter = FakeEmitter()
+        let clock = SlicedVirtualClock()
+        let engine = ClickEngine(emitter: emitter, clock: clock, callbackQueue: callbackQueue)
+        let done = DispatchSemaphore(value: 0)
+        let box = ReasonBox()
+        engine.onStop = { reason in
+            box.value = reason
+            done.signal()
+        }
+
+        let target = CGPoint(x: 200, y: 200)
+        _ = engine.start(
+            settings: ClickSettings(clicksPerSecond: 10, target: .fixed(target), stopCondition: .never),
+            safetyGuard: { _ in
+                if emitter.totalClicks >= 3 { emitter.cursor = CGPoint(x: 500, y: 500) }
+                return false
+            },
+            stopIfPointerMoves: true
+        )
+        t.expect(done.wait(timeout: .now() + 10) == .success, "run did not stop")
+        t.expectEqual(box.value, .pointerMoved)
+        t.expectEqual(emitter.totalClicks, 3)
+    }
+
+    t.test("the pointer-drift guard does not fire while the cursor stays at the target") {
+        let f = Fixture()
+        let target = CGPoint(x: 50, y: 50)
+        let reason = f.run(
+            ClickSettings(clicksPerSecond: 100, target: .fixed(target), stopCondition: .afterClicks(5)),
+            stopIfPointerMoves: true
+        )
+        t.expectEqual(reason, .completed)
+        t.expectEqual(f.emitter.totalClicks, 5)
+    }
+
+    t.test("the pointer-drift guard is inert for a cursor target") {
+        let f = Fixture()
+        let reason = f.run(
+            ClickSettings(clicksPerSecond: 100, stopCondition: .afterClicks(5)),
+            stopIfPointerMoves: true
+        )
+        t.expectEqual(reason, .completed)
+        t.expectEqual(f.emitter.totalClicks, 5)
     }
 
     t.test("a real SystemClock run keeps close to the requested rate") {

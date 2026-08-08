@@ -241,6 +241,12 @@ struct MenuPanelView: View {
                     .font(.callout)
                     .help("A panic stop that works even if the hotkey doesn't")
 
+                if model.useFixedPosition {
+                    Toggle("Stop if I move the pointer", isOn: $model.pointerGuardEnabled)
+                        .font(.callout)
+                        .help("Each click warps the pointer back to the target, so the corner stop is unreachable at fixed-point rates — this catches the same case")
+                }
+
                 Toggle("Launch at login", isOn: $model.launchAtLogin)
                     .font(.callout)
             }
